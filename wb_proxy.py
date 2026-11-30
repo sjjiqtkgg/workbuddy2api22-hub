@@ -28,6 +28,7 @@ import io
 import shutil
 import ipaddress
 from collections import OrderedDict, deque
+from datetime import date, timedelta
 import re
 import atexit
 import json
@@ -99,7 +100,9 @@ import wb_tiers
 import wb_upstream_pool
 import wb_webtools
 import wb_identity
+import wb_model_fallback
 import wb_prompt
+import wb_rescue
 import wb_modelsdev
 import wb_probes
 import wb_updates
@@ -1635,6 +1638,79 @@ def login_rate_limit_key(peer_ip, headers):
     if via_chain:
         return via_chain
     return peer_ip
+
+
+def client_ip_of(peer_ip, headers):
+    """Resolve client IP, trusting forwarded headers only from trusted proxies."""
+    return login_rate_limit_key(peer_ip, headers)
+
+
+_IP_BLACKLIST_CACHE_LOCK = threading.Lock()
+_IP_BLACKLIST_CACHE = {"key": None, "nets": ()}
+
+
+def invalidate_ip_blacklist_cache():
+    """Reset the compiled IP/CIDR blacklist cache after a settings change."""
+    with _IP_BLACKLIST_CACHE_LOCK:
+        _IP_BLACKLIST_CACHE["key"] = None
+        _IP_BLACKLIST_CACHE["nets"] = ()
+
+
+def _ip_blacklist_networks(accounts_dir=None):
+    """Return tuple of compiled ip_network objects, skipping work when empty."""
+    directory = ACCOUNTS_DIR if accounts_dir is None else accounts_dir
+    entries = tuple(wb_settings.ip_blacklist(directory))
+    if not entries:
+        return ()
+    cache_key = (directory, entries)
+    with _IP_BLACKLIST_CACHE_LOCK:
+        if _IP_BLACKLIST_CACHE["key"] == cache_key:
+            return _IP_BLACKLIST_CACHE["nets"]
+    nets = []
+    for entry in entries:
+        try:
+            nets.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            continue
+    compiled = tuple(nets)
+    with _IP_BLACKLIST_CACHE_LOCK:
+        _IP_BLACKLIST_CACHE["key"] = cache_key
+        _IP_BLACKLIST_CACHE["nets"] = compiled
+    return compiled
+
+
+def ip_is_blacklisted(ip_str, accounts_dir=None):
+    """Return True if normalized client IP falls in any blacklisted IP/CIDR."""
+    nets = _ip_blacklist_networks(accounts_dir)
+    if not nets:
+        return False
+    raw = str(ip_str or "").strip()
+    if not raw:
+        return False
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    for net in nets:
+        if addr.version == net.version and addr in net:
+            return True
+    return False
+
+
+_IP_BLACKLIST_EXEMPT_EXACT = frozenset((
+    "/", "/dashboard", "/ui", "/health", "/healthz",
+    "/console/state", "/settings", "/settings/save",
+))
+
+
+def is_ip_blacklist_exempt(path):
+    """Health checks and panel routes stay reachable to prevent operator lockout."""
+    clean = str(path or "").split("?", 1)[0]
+    if clean in _IP_BLACKLIST_EXEMPT_EXACT:
+        return True
+    return clean.startswith("/panel/")
 _models_cache = {"intl": {"at": 0.0, "data": None}, "cn": {"at": 0.0, "data": None}}
 #: 目录来源追踪（面板展示用）：每个 realm 最近一次构建/刷新清单的出处。
 #: source 取值见 catalog_meta()；fetched_at 是网关拿到这批数据的时刻；
@@ -1914,6 +1990,14 @@ def range_query(query):
         values = query.get(name) or [None]
         return values[0] if values else None
     return first("range"), first("since"), first("until")
+
+
+def _usage_board_window(period, since, until, now):
+    if period in ("d3", "d30"):
+        return now - (3 if period == "d3" else 30) * 86400, now
+    return range_window(period, since, until)
+
+
 def row_outcome(row):
     """Terminal state of a request row.
 
@@ -8733,6 +8817,120 @@ def _new_analytics_model_stat():
     return {**_new_analytics_stat(), **dict.fromkeys(_MODEL_CREDIT_SAMPLE_FIELDS, 0)}
 
 
+def _model_credit_sample_tokens(row, outcome, values):
+    # Legacy rows use zero for missing billing data as well as free requests.
+    # Keep only complete text requests with a known positive charge.
+    if (outcome != "completed" or (row.get("kind") or "chat") != "chat"
+            or values[5] <= 0 or not math.isfinite(values[5])):
+        return 0
+    return max(0, values[4] or (values[0] + values[1]))
+
+
+_MODEL_CREDIT_TREND_DAYS = (7, 14, 30)
+_USAGE_BOARD_RANGES = ("today", "d3", "week", "month", "d30", "all", "custom")
+_model_credit_trend_lock = threading.Lock()
+_model_credit_trend_state = {}
+_model_credit_window_state = {}
+
+
+def _advance_model_credit_buckets(state, inputs, log_key, since, until, recent=False):
+    # The recent index moves forward at midnight. An exact query resumes only
+    # when both bounds match, because a partial day cannot be recovered by day sums.
+    fingerprint = (inputs, None if recent else (since, until))
+    if (state.get("fingerprint") != fingerprint or (recent and since < state["since"])
+            or not _log_resume_ok(state, log_key)):
+        state.clear()
+        state.update(fingerprint=fingerprint, offset=0, tail=b"", key=log_key,
+                     buckets={}, max_at=0)
+    buckets = state["buckets"]
+    if recent:
+        floor = _local_day_key(since)
+        for day in [day for day in buckets if day < floor]:
+            del buckets[day]
+
+    def fold(row):
+        at, model = row.get("at"), row.get("model")
+        if not isinstance(at, (int, float)) or not math.isfinite(at):
+            return
+        if ((since is not None and at < since) or (until is not None and at > until)
+                or not isinstance(model, str) or not model):
+            return
+        values = _analytics_row_values(row)
+        try:
+            tokens = _model_credit_sample_tokens(row, row_outcome(row), values)
+            if not tokens or not math.isfinite(tokens):
+                return
+            day = _local_day_key(at)
+        except (TypeError, ValueError, OverflowError, OSError):
+            return
+        bucket = buckets.setdefault(day, {})
+        key = row_realm(row), model
+        old_tokens, old_credits, count = bucket.get(key, (0, 0, 0))
+        bucket[key] = old_tokens + tokens, old_credits + values[5], count + 1
+        state["max_at"] = max(state["max_at"], at)
+
+    offset, error = _scan_usage_from(
+        state["offset"], fold,
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until),
+        bounds=(since, until))
+    if error is not None:
+        state.clear()
+        raise error
+    state.update(offset=offset, tail=_log_tail_signature(offset), key=log_key, since=since)
+    return buckets
+
+
+def model_credit_trend(realm, days=None, *, since=None, until=None, rolling=False):
+    """Share daily aggregates for recent presets and honor exact custom cutoffs."""
+    now = time.time()
+    if days is not None:
+        since = _local_midnight(now, days_back=days - 1)
+    first = _local_day_key(since) if since is not None else None
+    last = _local_day_key(until if until is not None else now)
+    recent_floor = _local_midnight(now, days_back=31)
+    with _model_credit_trend_lock:
+        inputs = (USAGE_LOG, _realm_inputs(), wb_time.enabled(), time.tzname)
+        log_key = _usage_log_key()
+        recent = _model_credit_trend_state
+        exact = _model_credit_window_state
+        if since is not None and since >= recent_floor and (until is None or rolling):
+            buckets = _advance_model_credit_buckets(recent, inputs, log_key, recent_floor,
+                                                     None, recent=True)
+            if until is not None and recent["max_at"] > until:
+                buckets = _advance_model_credit_buckets(exact, inputs, log_key, since, until)
+            elif since != _local_midnight(since):
+                # Only the first day's boundary is partial for an open or rolling range.
+                edge = _advance_model_credit_buckets(
+                    {}, inputs, log_key, since, _local_midnight(since, days_back=-1))
+                buckets = {**buckets, first: edge.get(first, {})}
+        else:
+            buckets = _advance_model_credit_buckets(exact, inputs, log_key, since, until)
+
+        by_model, observed = {}, set()
+        for day, entries in sorted(buckets.items()):
+            if (first is not None and day < first) or day > last:
+                continue
+            for (sample_realm, model), (tokens, credits, count) in entries.items():
+                if sample_realm == realm:
+                    observed.add(day)
+                    by_model.setdefault(model, []).append({
+                        "date": day, "tokens": tokens, "credits": credits, "samples": count,
+                        "credits_per_100m_tokens": credits / tokens * 100_000_000,
+                    })
+    if first is None:
+        first = min(observed, default=last)
+    start_date = date.fromisoformat(first)
+    span = (date.fromisoformat(last) - start_date).days
+    if 0 <= span <= 366:
+        dates = [(start_date + timedelta(days=offset)).isoformat() for offset in range(span + 1)]
+    else:
+        dates = sorted(observed | {first, last}) if span > 366 else []
+    models = sorted(by_model.items(), key=lambda item: (
+        -sum(point["tokens"] for point in item[1]), item[0]))
+    return {"dates": dates, "models": [{"model": name, "points": points}
+                                       for name, points in models]}
+
+
 # Rows the per-key table folds traffic into when no real key id applies.
 # `before` and `anon` are told apart by whether the row carries a `key` field
 # at all: rows written before this feature existed have none, and their number
@@ -8869,12 +9067,7 @@ def _fold_usage_analytics(row, realm, maps, half, pricing_on=None, also=None,
     _priced_note(priced, row, cost, pricing)
     cost_cny = cost["cny"] if cost["known"] else 0.0
     vals = _analytics_row_values(row)
-    # Zero also means "credit missing" in legacy rows. Pair tokens and credits
-    # only on completed text requests with an actual positive charge.
-    sample_tokens = 0
-    if (not is_err and (row.get("kind") or "chat") == "chat"
-            and vals[5] > 0 and math.isfinite(vals[5])):
-        sample_tokens = max(0, vals[4] or (vals[0] + vals[1]))
+    sample_tokens = _model_credit_sample_tokens(row, outcome, vals)
     acct_uid = row.get("account") or "(unattributed)"
     m_id = row.get("model") or "(unknown)"
     # A row written before this feature existed has no `key` field at all; a
@@ -11240,10 +11433,7 @@ def _build_usage_board(key, matrix, stop, progress):
     if stop.is_set():
         return None, None
     now = time.time()
-    if period in ("d3", "d30"):
-        lo, hi = now - (3 if period == "d3" else 30) * 86400, now
-    else:
-        lo, hi = range_window(period, since, until)
+    lo, hi = _usage_board_window(period, since, until, now)
     shi = now if hi is None else hi
     slo = lo if lo is not None else _local_midnight(now, 365) if period == "all" else shi - 86400
     span = shi - slo
@@ -13243,6 +13433,8 @@ def runtime_settings_view():
                                         else MAX_PAYLOAD_BYTES),
         "usage": wb_settings.usage_config(ACCOUNTS_DIR),
         "prompt": wb_settings.prompt_config(ACCOUNTS_DIR),
+        "model_fallback": wb_settings.model_fallback_config(ACCOUNTS_DIR),
+        "ip_blacklist": wb_settings.ip_blacklist(ACCOUNTS_DIR),
         "window_probe": wb_settings.window_probe(ACCOUNTS_DIR),
         "quota_scan_models": wb_settings.quota_scan_models(ACCOUNTS_DIR),
         "quota_scan_interval_hours": quota_scan_interval_hours(),
@@ -13250,7 +13442,7 @@ def runtime_settings_view():
         "accounts_dir": ACCOUNTS_DIR,
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
-"version": "2.2.9",
+"version": "2.3.3",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -17196,14 +17388,19 @@ def banned_model_message(model):
 
 
 def key_open_kwargs(entry):
-    """Open-upstream kwargs carrying a key's account restriction, if any.
+    """Open-upstream kwargs carrying a key's account/model restrictions, if any.
 
     The unrestricted path must not pass the keyword at all: test stubs and
     third-party pool implementations keep their old signature, and None is
     exactly "no restriction".
     """
+    out = {}
     allowed = wb_settings.key_allowed_accounts(entry)
-    return {"allowed_accounts": allowed} if allowed is not None else {}
+    if allowed is not None:
+        out["allowed_accounts"] = allowed
+    if isinstance(entry, dict) and entry.get("models"):
+        out["allowed_models"] = list(entry.get("models") or [])
+    return out
 
 
 def key_model_message(entry, model):
@@ -17221,6 +17418,9 @@ def key_model_message(entry, model):
 # (panel degrade.go). Restarts clear it, which is fine - the next rejection
 # re-triggers it.
 PROMPT_DEGRADE = wb_prompt.DegradeGate()
+# Request-scoped 11-128 content rescue memory (PR #301 semantics): caches the
+# confirmed rescue stage keyed by (realm, model, prompt_mode, system, tools).
+CONTENT_RESCUE = wb_rescue.ContentRescueMemory()
 
 
 def prompt_mode_config():
@@ -19104,10 +19304,42 @@ def schedule_window_probe(account, model, reset_at, cap=False, cap_at=0.0):
         return False
 
 
+def _fallback_model_catalog(realm):
+    """Return (available_models, free_models) for model fallback without network I/O."""
+    r = realm if realm in ("intl", "cn") else "intl"
+    free = list(free_model_candidates(r))
+    free_set = free_models_by_realm().get(r) or set()
+    for mid in sorted(free_set):
+        if mid not in free and is_chat_model(mid):
+            free.append(mid)
+    available = list(free)
+    seen = set(available)
+    sources = [(_models_cache.get(r) or {}).get("data") or []]
+    cached = read_cached_remote_catalog(r)
+    if cached:
+        sources.append(list((cached[1] or {}).items()))
+    sources.append(getattr(
+        wb_catalog, "STATIC_CN_MODELS" if r == "cn" else "STATIC_INTL_MODELS",
+        getattr(wb_catalog, "STATIC_MODELS", []),
+    ))
+    for source in sources:
+        for entry in source or ():
+            if isinstance(entry, tuple):
+                mid = entry[0]
+            else:
+                mid = entry.get("id") if isinstance(entry, dict) else None
+            mid = str(mid or "").strip()
+            if not mid or mid in seen or not is_chat_model(mid):
+                continue
+            seen.add(mid)
+            available.append(mid)
+    return available, free
+
+
 def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=None,
                   allow_product_switch=True,
                   pin_account=None, defer_egress_success=False,
-                  allowed_accounts=None):
+                  allowed_accounts=None, allowed_models=None):
     # Refresh the daily guards before picking. The scan underneath is
     # incremental and TTL-cached, so this is a stat() plus a cached dict on
     # the hot path, and an account parked by any of the guards is skipped
@@ -19127,6 +19359,92 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
     requested_model = str(payload.get("model") or "")
     model = intl_model_alias(requested_model, realm)
     texts, _ = _ensure_pools()
+    # Read prompt mode & 6004 fallback config once per request.
+    prompt_mode = prompt_mode_config().get("mode") or "passthrough"
+    rescue_allowed = (prompt_mode != "custom")
+    raw_messages = payload.get("messages") if isinstance(payload, dict) else None
+    raw_tools = payload.get("tools") if isinstance(payload, dict) else None
+    try:
+        fb_cfg = wb_settings.model_fallback_config(ACCOUNTS_DIR)
+    except Exception:
+        fb_cfg = {"enabled": False, "auto_chain": False, "chains": {}}
+    fb_enabled = bool(fb_cfg.get("enabled"))
+
+    # Only pass `allowed` when the request actually carries a restriction: a
+    # stub pool in tests (and any external pool implementation) keeps its old
+    # count_ready signature for the unrestricted path.
+    def _texts_count_ready(target_model):
+        if texts is None:
+            return 1
+        if allowed_accounts is not None:
+            return texts.count_ready(realm, model=target_model,
+                                     allowed=allowed_accounts)
+        return texts.count_ready(realm, model=target_model)
+
+    def _pick_fallback_model(current_model, visited_set):
+        if not fb_enabled:
+            return ""
+        avail, free = ([], [])
+        if fb_cfg.get("auto_chain"):
+            try:
+                avail, free = _fallback_model_catalog(realm)
+            except Exception:
+                avail, free = ([], [])
+        chains_map = fb_cfg.get("chains") or {}
+        cands = wb_model_fallback.resolve_candidates(
+            current_model,
+            chains_map,
+            auto_chain=False,
+            visited=visited_set,
+        )
+        if (not cands and fallback_hops == 0
+                and requested_model and requested_model != current_model):
+            # Also match chains keyed by the client-facing model name before
+            # intl_model_alias() rewrote it (e.g. deepseek-v4.1-flash -> -sg).
+            cands = wb_model_fallback.resolve_candidates(
+                requested_model,
+                chains_map,
+                auto_chain=False,
+                visited=visited_set,
+            )
+        if fb_cfg.get("auto_chain"):
+            auto_cands = wb_model_fallback.resolve_candidates(
+                current_model,
+                {},
+                auto_chain=True,
+                available_models=avail,
+                free_models=free,
+                visited=set(visited_set) | set(cands),
+            )
+            cands = list(cands) + list(auto_cands)
+        visited_low = {str(m or "").strip().lower() for m in visited_set}
+        other_realm = "cn" if realm == "intl" else "intl"
+        for cand in cands:
+            resolved = intl_model_alias(cand, realm)
+            if not resolved or not wb_model_fallback.is_callable_model(resolved):
+                continue
+            if resolved.lower() in visited_low or cand.lower() in visited_low:
+                continue
+            if is_model_banned(resolved) or exclusive_realm(resolved) == other_realm:
+                continue
+            if allowed_models:
+                key_stub = {"models": allowed_models}
+                if not (wb_settings.key_allows_model(key_stub, cand)
+                        or wb_settings.key_allows_model(key_stub, resolved)):
+                    continue
+            if pinned is not None:
+                if not pinned.ready(model=resolved):
+                    continue
+            elif texts is not None:
+                if _texts_count_ready(resolved) <= 0:
+                    continue
+            return resolved
+        return ""
+
+    initial_model = model
+    visited_models = {m for m in (model, requested_model) if m}
+    fallback_hops = 0
+
     pinned = pin_account if pin_account is not None else pinned_account()
     if pinned is not None:
         if texts is not None:
@@ -19145,9 +19463,19 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                 409, "pinned account '%s' belongs to realm %s, request targets %s"
                 % (pinned_ref(), pinned.realm, realm), pinned.uid)
         if not pinned.ready(model=model):
-            raise PinnedAccountError(
-                503, "pinned account '%s' is not usable right now: %s"
-                % (pinned_ref(), pinned.unavailable_reason(model)), pinned.uid)
+            alt = (_pick_fallback_model(model, visited_models)
+                   if (fb_enabled and pinned.blocked_by_model_cooldown(model))
+                   else "")
+            if alt:
+                log("pinned account %s model '%s' in 6004/cooldown -> falling back to '%s'"
+                    % (pinned.uid[:8], model, alt))
+                model = alt
+                visited_models.add(model)
+                fallback_hops += 1
+            else:
+                raise PinnedAccountError(
+                    503, "pinned account '%s' is not usable right now: %s"
+                    % (pinned_ref(), pinned.unavailable_reason(model)), pinned.uid)
     # 连坐保护：同一区域刚有账号被上游封禁，整池暂停派发。这里直接快速
     # 失败、一个上游请求都不发——继续打只会把同一台设备上的其他账号也送走。
     hold = restriction_hold_remaining(realm)
@@ -19168,6 +19496,17 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         # object across retries, and so the client-visible model never changes.
         upstream_body = dict(upstream_body)
         upstream_body["model"] = model
+    base_upstream_body = upstream_body
+    rescue_key_cache = {}
+
+    def _current_rescue_key():
+        if model not in rescue_key_cache:
+            rescue_key_cache[model] = wb_rescue.rescue_key(
+                realm, model, prompt_mode, raw_messages, raw_tools)
+        return rescue_key_cache[model]
+
+    rescue_stage = 0
+    rescue_from_cache = False
     # PATCHED-BY-OPS: 客户端未提供会话标识时，用对话稳定前缀兜底。
     # 位置放在 build_upstream_body 之后，保证键与真正发往上游的消息一致
     # （该函数可能在最前面插入 SYSTEM_PROMPT）。affinity_page 只在超限对话上
@@ -19183,16 +19522,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
     # 每请求新生成（见 wb_identity.new_turn_request_id）。生成在重试循环外，
     # 循环里只把它传给身份构造；桌面端 / VSCode 分支不消费它，行为不变。
     turn_request_id = wb_identity.new_turn_request_id()
-    # Only pass `allowed` when the request actually carries a restriction: a
-    # stub pool in tests (and any external pool implementation) keeps its old
-    # count_ready signature for the unrestricted path.
-    if texts is None:
-        ready_total = 1
-    elif allowed_accounts is not None:
-        ready_total = texts.count_ready(realm, model=model,
-                                        allowed=allowed_accounts)
-    else:
-        ready_total = texts.count_ready(realm, model=model)
+    ready_total = _texts_count_ready(model)
     total = 1 if pinned is not None else max(1, ready_total)
     tried = set()
     # 这一轮请求已经记过账的账号：重试轮（transient_hits 后 tried.clear() 整池
@@ -19303,466 +19633,589 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                 return None
 
     attempt = 0
+    saw_6004 = False
+
+    def _prepare_model_body():
+        nonlocal upstream_body, rescue_stage, rescue_from_cache
+        rescue_stage = 0
+        rescue_from_cache = False
+        if rescue_allowed and not CONTENT_RESCUE.is_empty():
+            cached_stage = CONTENT_RESCUE.get(_current_rescue_key())
+            if cached_stage > 0:
+                upstream_body = wb_rescue.apply_rescue_stage(
+                    base_upstream_body, cached_stage)
+                rescue_stage = cached_stage
+                rescue_from_cache = True
+                return
+        upstream_body = base_upstream_body
+
+    _prepare_model_body()
     while True:
-        attempt += 1
-        if attempt > max_attempts:
-            break
-        # 上一轮拿到的名额如果没被交出去（任何 continue/break 都意味着这次尝试
-        # 没把响应交给调用方），在这里统一归还。成功路径会在 return 前把它绑到
-        # 响应对象上并清空这个标记，所以只有失败路径会走到这里。
-        if slot_held is not None:
-            account_slot_release(slot_held)
-            slot_held = None
-        if pinned is not None:
-            account = pinned if pinned.uid not in tried else None
-            # 固定账号（/u/<ref>/ 路由、流式中断后的原地重连）也要占名额，
-            # 否则下一轮开头的统一归还就会释放一个从未占过的名额。固定账号没有
-            # 「换一个」的余地，所以名额被占满时短暂等待，等不到就报池子忙。
-            if account is not None:
-                got = account_slot_acquire(account)
-                waited = 0.0
-                while not got and waited < ACCOUNT_SLOT_WAIT_MAX:
-                    time.sleep(0.05)
-                    waited += 0.05
+        while True:
+            attempt += 1
+            if attempt > max_attempts:
+                break
+            # 上一轮拿到的名额如果没被交出去（任何 continue/break 都意味着这次尝试
+            # 没把响应交给调用方），在这里统一归还。成功路径会在 return 前把它绑到
+            # 响应对象上并清空这个标记，所以只有失败路径会走到这里。
+            if slot_held is not None:
+                account_slot_release(slot_held)
+                slot_held = None
+            if pinned is not None:
+                account = pinned if pinned.uid not in tried else None
+                # 固定账号（/u/<ref>/ 路由、流式中断后的原地重连）也要占名额，
+                # 否则下一轮开头的统一归还就会释放一个从未占过的名额。固定账号没有
+                # 「换一个」的余地，所以名额被占满时短暂等待，等不到就报池子忙。
+                if account is not None:
                     got = account_slot_acquire(account)
-                if not got:
-                    account = None
-        elif refresh_uid is not None:
-            account = pool_account(refresh_uid)
-            refresh_uid = None
-            # 令牌刷新后的原地重试同样是「固定账号」：占不到名额就等，等不到
-            # 就放弃这一次尝试，不能凭空释放一个没占过的名额。
-            if account is not None:
-                got = account_slot_acquire(account)
-                waited = 0.0
-                while not got and waited < ACCOUNT_SLOT_WAIT_MAX:
-                    time.sleep(0.05)
-                    waited += 0.05
+                    waited = 0.0
+                    while not got and waited < ACCOUNT_SLOT_WAIT_MAX:
+                        time.sleep(0.05)
+                        waited += 0.05
+                        got = account_slot_acquire(account)
+                    if not got:
+                        account = None
+            elif refresh_uid is not None:
+                account = pool_account(refresh_uid)
+                refresh_uid = None
+                # 令牌刷新后的原地重试同样是「固定账号」：占不到名额就等，等不到
+                # 就放弃这一次尝试，不能凭空释放一个没占过的名额。
+                if account is not None:
                     got = account_slot_acquire(account)
-                if not got:
-                    account = None
-        else:
-            account = pick_account()
-        if (account is None and pinned is None
-                and (transient_hits or local_net_hits)):
-            # Pool rotation is bookkeeping, not an upstream attempt. Re-pick
-            # in this iteration so a two-account pool keeps its third request.
-            # Local DNS/route failures need the same bounded retry path.
-            tried.clear()
-            time.sleep(min(1.5 * (transient_hits or local_net_hits), 3.0))
-            account = pick_account()
-        if account is None:
-            break
-        if account.realm != realm:
-            if session_key and POOL: POOL.affinity.demote(session_key, account.uid)
-            account_slot_release(account)
-            continue
-        tried.add(account.uid)
-        last_uid = account.uid
-        slot_held = account
-        cfg = wb_accounts.get_realm_config(account.realm)
-        chat_url = account.chat_base_url() + CHAT_PATH
-        # The cache key is account scoped, so it is rebuilt per candidate rather
-        # than once up front. Opt-in only: measurement showed the upstream
-        # caches prefixes without it (see prompt_cache_key_enabled).
-        if prompt_cache_key_enabled():
-            attempt_body = inject_prompt_cache_key(upstream_body, account.uid, session_key)
-        else:
-            attempt_body = upstream_body
-        if account.realm == "cn" and isinstance(attempt_body.get("tools"), list):
-            attempt_body = dict(attempt_body)
-            attempt_body["tools"] = [dict(tool, function=dict(tool["function"]))
-                                     if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
-                                     else tool for tool in attempt_body["tools"]]
-            inline_kimi_tool_schemas(attempt_body)
-        # 官方 CLI 的 chat 请求体（见 wb_identity）：gzip（RequestBodyGzip=true，
-        # 带 Content-Encoding: gzip）+ 注入 cache_retention=long；Responses API
-        # 的字段 / 客户端 metadata 不带。VSCode 官方主 chat 也默认 gzip
-        # （RequestBodyGzip=true → executeByMode → createCustomFetch 压缩）。
-        cli_identity = account.is_cli_identity()
-        vscode_identity = account.product == wb_identity.PRODUCT_VSCODE
-        if cli_identity:
-            attempt_body = {k: v for k, v in attempt_body.items()
-                            if k not in wb_identity.CLI_BODY_DROP_FIELDS}
-            attempt_body["cache_retention"] = wb_identity.CLI_CACHE_RETENTION
-        # 会话头族（X-Conversation-ID / -Request-ID）的语义见 wb_identity：桌面端
-        # 官方客户端同一会话复用同一个 id：桌面端 / CLI 按 (账号, 会话键) 稳定
-        # 派生（#448），客户端没给会话键时保持每请求新生成；VSCode 按官方
-        # BaseAgent 的 32hex 形态每请求新生成，并带 X-Model-ID。
-        # 缺了这套头上游的渠道校验会回 400 / code 11-128（conversation id
-        # missing）。跨账号重试时按账号各自派生，不会把两个号串到同一个会话上。
-        # 重试换号时 session_key / turn_request_id / vscode_conversation_id 都不变。
-        if account.product == wb_identity.PRODUCT_VSCODE:
-            conv_id = vscode_conversation_id
-        elif session_key:
-            conv_id = wb_identity.conversation_id_for(account.uid, session_key)
-        else:
-            conv_id = None
-        req_headers = account.headers(
-            purpose="chat", session_key=session_key,
-            turn_request_id=turn_request_id, model=model,
-            conversation_id=conv_id)
-        if (account.product == wb_identity.PRODUCT_DESKTOP
-                and wb_identity.desktop_chat_compat_enabled(getattr(account, "accounts_dir", None))):
-            attempt_body = wb_identity.inject_conversation_fields(
-                attempt_body, req_headers.get("X-Conversation-Request-ID"))
-        attempt_data = encode_upstream_body(attempt_body)
-        if cli_identity or vscode_identity:
-            attempt_data = wb_identity.gzip_body(attempt_data)
-        if cli_identity or vscode_identity:
-            req_headers["Content-Encoding"] = wb_identity.REQUEST_CONTENT_ENCODING
-        req = urllib.request.Request(chat_url, data=attempt_data, method="POST",
-                                     headers=req_headers)
-        req.wb_exact_headers = list(req_headers.items())
-        try:
-            resp = wb_accounts.urlopen(req, timeout=header_timeout,
-                                       proxy=account.proxy)
-            _apply_stream_idle_timeout(resp, idle_timeout)
-            account.note_success(model=model)
-            if egress_backoff and not defer_egress_success:
-                # This outbound path just served a request, so its transient
-                # streak is over (same rule as the account's note_success).
-                # Callers that read the body afterwards defer this to the end
-                # of the read: a stream that dies mid-body is not a success.
-                wb_egress.note_success(
-                    wb_upstream_pool.egress_key(chat_url, account.proxy))
-            reset_switch_counter(account, model)
-            # 名额交给响应对象：它一直占到上游 body 读完/关掉为止（流式回复拿到
-            # 头之后还要读几十秒，那段时间上游仍算这个账号在跑）。绑定后本地
-            # 标记置空，循环开头就不会再重复归还。
-            bind_account_slot_to_response(resp, account)
+                    waited = 0.0
+                    while not got and waited < ACCOUNT_SLOT_WAIT_MAX:
+                        time.sleep(0.05)
+                        waited += 0.05
+                        got = account_slot_acquire(account)
+                    if not got:
+                        account = None
+            else:
+                account = pick_account()
+            if (account is None and pinned is None
+                    and (transient_hits or local_net_hits)):
+                # Pool rotation is bookkeeping, not an upstream attempt. Re-pick
+                # in this iteration so a two-account pool keeps its third request.
+                # Local DNS/route failures need the same bounded retry path.
+                tried.clear()
+                time.sleep(min(1.5 * (transient_hits or local_net_hits), 3.0))
+                account = pick_account()
+            if account is None:
+                break
+            if account.realm != realm:
+                if session_key and POOL: POOL.affinity.demote(session_key, account.uid)
+                account_slot_release(account)
+                continue
+            tried.add(account.uid)
+            last_uid = account.uid
+            slot_held = account
+            cfg = wb_accounts.get_realm_config(account.realm)
+            chat_url = account.chat_base_url() + CHAT_PATH
+            # The cache key is account scoped, so it is rebuilt per candidate rather
+            # than once up front. Opt-in only: measurement showed the upstream
+            # caches prefixes without it (see prompt_cache_key_enabled).
+            if prompt_cache_key_enabled():
+                attempt_body = inject_prompt_cache_key(upstream_body, account.uid, session_key)
+            else:
+                attempt_body = upstream_body
+            if account.realm == "cn" and isinstance(attempt_body.get("tools"), list):
+                attempt_body = dict(attempt_body)
+                attempt_body["tools"] = [dict(tool, function=dict(tool["function"]))
+                                         if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+                                         else tool for tool in attempt_body["tools"]]
+                inline_kimi_tool_schemas(attempt_body)
+            # 官方 CLI 的 chat 请求体（见 wb_identity）：gzip（RequestBodyGzip=true，
+            # 带 Content-Encoding: gzip）+ 注入 cache_retention=long；Responses API
+            # 的字段 / 客户端 metadata 不带。VSCode 官方主 chat 也默认 gzip
+            # （RequestBodyGzip=true → executeByMode → createCustomFetch 压缩）。
+            cli_identity = account.is_cli_identity()
+            vscode_identity = account.product == wb_identity.PRODUCT_VSCODE
+            if cli_identity:
+                attempt_body = {k: v for k, v in attempt_body.items()
+                                if k not in wb_identity.CLI_BODY_DROP_FIELDS}
+                attempt_body["cache_retention"] = wb_identity.CLI_CACHE_RETENTION
+            # 会话头族（X-Conversation-ID / -Request-ID）的语义见 wb_identity：桌面端
+            # 官方客户端同一会话复用同一个 id：桌面端 / CLI 按 (账号, 会话键) 稳定
+            # 派生（#448），客户端没给会话键时保持每请求新生成；VSCode 按官方
+            # BaseAgent 的 32hex 形态每请求新生成，并带 X-Model-ID。
+            # 缺了这套头上游的渠道校验会回 400 / code 11-128（conversation id
+            # missing）。跨账号重试时按账号各自派生，不会把两个号串到同一个会话上。
+            # 重试换号时 session_key / turn_request_id / vscode_conversation_id 都不变。
+            if account.product == wb_identity.PRODUCT_VSCODE:
+                conv_id = vscode_conversation_id
+            elif session_key:
+                conv_id = wb_identity.conversation_id_for(account.uid, session_key)
+            else:
+                conv_id = None
+            req_headers = account.headers(
+                purpose="chat", session_key=session_key,
+                turn_request_id=turn_request_id, model=model,
+                conversation_id=conv_id)
+            if (account.product == wb_identity.PRODUCT_DESKTOP
+                    and wb_identity.desktop_chat_compat_enabled(getattr(account, "accounts_dir", None))):
+                attempt_body = wb_identity.inject_conversation_fields(
+                    attempt_body, req_headers.get("X-Conversation-Request-ID"))
+            attempt_data = encode_upstream_body(attempt_body)
+            if cli_identity or vscode_identity:
+                attempt_data = wb_identity.gzip_body(attempt_data)
+            if cli_identity or vscode_identity:
+                req_headers["Content-Encoding"] = wb_identity.REQUEST_CONTENT_ENCODING
+            req = urllib.request.Request(chat_url, data=attempt_data, method="POST",
+                                         headers=req_headers)
+            req.wb_exact_headers = list(req_headers.items())
             try:
-                resp._wb_account_uid = account.uid
-            except Exception:
-                pass
-            if model != requested_model:
+                resp = wb_accounts.urlopen(req, timeout=header_timeout,
+                                           proxy=account.proxy)
+                _apply_stream_idle_timeout(resp, idle_timeout)
+                account.note_success(model=model)
+                if rescue_allowed and rescue_stage > 0 and fallback_hops == 0:
+                    CONTENT_RESCUE.remember(_current_rescue_key(), rescue_stage)
+                if egress_backoff and not defer_egress_success:
+                    # This outbound path just served a request, so its transient
+                    # streak is over (same rule as the account's note_success).
+                    # Callers that read the body afterwards defer this to the end
+                    # of the read: a stream that dies mid-body is not a success.
+                    wb_egress.note_success(
+                        wb_upstream_pool.egress_key(chat_url, account.proxy))
+                reset_switch_counter(account, model)
+                # 名额交给响应对象：它一直占到上游 body 读完/关掉为止（流式回复拿到
+                # 头之后还要读几十秒，那段时间上游仍算这个账号在跑）。绑定后本地
+                # 标记置空，循环开头就不会再重复归还。
+                bind_account_slot_to_response(resp, account)
                 try:
-                    resp._wb_billed_model = model
+                    resp._wb_account_uid = account.uid
                 except Exception:
                     pass
-            slot_held = None
-            # The third element is the reasoning effort this request ran at: the
-            # body is rebuilt per attempt, but the effort is a property of the
-            # model and the request, and the callers record it on the usage row.
-            return resp, account, upstream_effort_of(upstream_body, model)
-        except urllib.error.HTTPError as exc:
-            # 归因（#743）：所有 HTTPError 分支共用，exit 的 raise 路径也能
-            # 带回实际账号与出口；400 分支因此不再需要单独补一次。
-            try:
-                exc.account_uid = account.uid
-                exc.proxy_slot = account.proxy_slot
-                exc.proxy_exit = egress_exit(account.proxy)
-                if dump_11_128_mode():
-                    exc.wb_outbound_body = attempt_data
-                    exc.wb_outbound_encoding = (
-                        "gzip" if (cli_identity or vscode_identity) else "identity")
-                    exc.wb_outbound_headers = dict(req_headers)
-                    exc.wb_outbound_url = chat_url
-                    exc.wb_outbound_product = getattr(account, "product", "")
-                    exc.wb_outbound_realm = getattr(account, "realm", "")
-            except Exception:
-                pass
-            if exc.code == 429:
+                if model != requested_model:
+                    try:
+                        resp._wb_billed_model = model
+                    except Exception:
+                        pass
+                if fallback_hops > 0:
+                    try:
+                        resp._wb_fallback_from = initial_model
+                    except Exception:
+                        pass
+                slot_held = None
+                # The third element is the reasoning effort this request ran at: the
+                # body is rebuilt per attempt, but the effort is a property of the
+                # model and the request, and the callers record it on the usage row.
+                return resp, account, upstream_effort_of(upstream_body, model)
+            except urllib.error.HTTPError as exc:
+                # 归因（#743）：所有 HTTPError 分支共用，exit 的 raise 路径也能
+                # 带回实际账号与出口；400 分支因此不再需要单独补一次。
                 try:
-                    detail = read_http_error(exc, 600).decode("utf-8", "replace")
+                    exc.account_uid = account.uid
+                    exc.proxy_slot = account.proxy_slot
+                    exc.proxy_exit = egress_exit(account.proxy)
+                    if dump_11_128_mode():
+                        exc.wb_outbound_body = attempt_data
+                        exc.wb_outbound_encoding = (
+                            "gzip" if (cli_identity or vscode_identity) else "identity")
+                        exc.wb_outbound_headers = dict(req_headers)
+                        exc.wb_outbound_url = chat_url
+                        exc.wb_outbound_product = getattr(account, "product", "")
+                        exc.wb_outbound_realm = getattr(account, "realm", "")
                 except Exception:
-                    detail = ""
-                reset_at = parse_rate_limit_reset(detail)
-                if rate_limit_is_credit_exhausted(detail):
-                    account.note_balance_cooled(
-                        "HTTP 429 (credits exhausted)", detail=detail)
-                    log("account %s credits exhausted (429/14018), parked until 04:00"
-                        % account.uid[:8])
-                    if session_key and POOL:
-                        POOL.affinity.demote(session_key, account.uid)
-                    last_error = exc
-                    continue
-                if rate_limit_is_account_level(detail, reset_at):
-                    wait = account.note_soft_rate("HTTP 429 (account soft rate)")
-                    log("account %s soft-rate limited (%r), cooling %.0fs (streak %d)"
-                        % (account.uid[:8], credential_scope_phrase(detail), wait,
-                           account.soft_streak))
+                    pass
+                if exc.code == 429:
+                    try:
+                        detail = read_http_error(exc, 600).decode("utf-8", "replace")
+                    except Exception:
+                        detail = ""
+                    reset_at = parse_rate_limit_reset(detail)
+                    if rate_limit_is_credit_exhausted(detail):
+                        account.note_balance_cooled(
+                            "HTTP 429 (credits exhausted)", detail=detail)
+                        log("account %s credits exhausted (429/14018), parked until 04:00"
+                            % account.uid[:8])
+                        if session_key and POOL:
+                            POOL.affinity.demote(session_key, account.uid)
+                        last_error = exc
+                        continue
+                    if rate_limit_is_account_level(detail, reset_at):
+                        wait = account.note_soft_rate("HTTP 429 (account soft rate)")
+                        log("account %s soft-rate limited (%r), cooling %.0fs (streak %d)"
+                            % (account.uid[:8], credential_scope_phrase(detail), wait,
+                               account.soft_streak))
+                        if session_key and POOL:
+                            POOL.affinity.demote(session_key, account.uid)
+                        last_error = exc
+                        last_429 = exc
+                        last_429_detail = detail
+                        continue
+                    # No reset clock, so nothing here says whether the limit is on
+                    # the credential or on one model. For a recognised soft-limit
+                    # shape the repetition is the evidence: the window goes on this
+                    # model and grows on the short ladder (60s up to 10m) instead of
+                    # the credential's 600s -> 2h one. An unrecognised body gets the
+                    # same 60s on one model, with no streak at all.
+                    wait = max(1.0, reset_at - time.time()) if reset_at else 60.0
+                    if reset_at is None and rate_limit_is_soft_shape(detail):
+                        wait = account.note_unscoped_rate(model)
+                        log("account %s: unscoped 429, parking '%s' for %.0fs "
+                            "(unscoped streak %d)"
+                            % (account.uid[:8], model, wait, account.unscoped_streak))
+                    # Model-scoped: only this model is throttled for this account,
+                    # so sibling models stay serviceable on the same credential.
+                    account.note_error("HTTP 429 (model throttled)", model=model, until=reset_at,
+                                       cooldown=wait, detail=detail)
+                    # 除了记冷却，还要把重置时刻交给后台探针：到点主动发一个最小
+                    # 请求，把新一轮窗口的计时起点钉在那一刻（窗口按首次请求起算）。
+                    #
+                    # 「达到限额」的唯一标志是上游返回 6004（用户口径）：别的 429
+                    # 即使带重置墙钟也不构成额度判定。这个事实跟窗口一起落盘，
+                    # 于是**任何模型**（含国内版按积分计费的 deepseek-v4.1-flash）
+                    # 都能保住"配额用尽 + 撞线时刻"，面板不会把它误写成一次临时
+                    # 限流（issue #668）。凭证档的 model_caps 仍只覆盖免费模型：
+                    # 那是限额联动的范围，与"这是不是配额用尽"是两件事。
+                    is_cap = rate_limit_is_cap(detail)
+                    cap_at = time.time() if is_cap else 0.0
+                    if is_cap:
+                        saw_6004 = True
+                        account.model_cap_marks[model] = cap_at
+                    schedule_window_probe(account, model, reset_at, cap=is_cap,
+                                          cap_at=cap_at)
+                    if reset_at:
+                        # A cap with a reset clock is the one observable moment the
+                        # window budget can be measured from; the usage rows alone
+                        # lose it (only the last account of a retry batch keeps its
+                        # attribution). See note_limit_event().
+                        note_limit_event(account, model, reset_at)
+                        # 「达到限额」的唯一标志是上游返回 6004（用户口径）：别的
+                        # 429 即使带重置墙钟也不构成额度判定，不记 cap、不写盘。
+                        # 记录范围（免费模型）由 note_model_cap 把守——范围外的
+                        # 模型返回 False，重启后自动放开，不参与持久化禁用。
+                        if is_cap:
+                            try:
+                                if account.note_model_cap(model, reset_at):
+                                    _save_account_caps(account, model, reset_at)
+                            except Exception as exc:
+                                log("account %s: model cap not persisted: %s"
+                                    % (account.uid[:8], exc))
+                    if auto_switch and _try_switch_product(account, model):
+                        # 换了身分就等于换了一条配额线：要把它从「已试过」拿掉，
+                        # 并清掉刚刚记下的模型冷却，否则下一轮回圈会找不到帐号。
+                        # keep_caps：6004 的禁用（仍在恢复期内）跨身分成立，不能
+                        # 被这次清理带走——真机实测它会让 6004 之后账号立刻又可用。
+                        tried.discard(account.uid)
+                        try:
+                            account.clear_error(model=model, keep_caps=True)
+                        except Exception:
+                            pass
+                        if session_key and POOL:
+                            POOL.affinity.demote(session_key, account.uid)
+                        continue
+                    log("account %s throttled on '%s' (429), retry in %ds"
+                        % (account.uid[:8], model, int(wait)))
                     if session_key and POOL:
                         POOL.affinity.demote(session_key, account.uid)
                     last_error = exc
                     last_429 = exc
                     last_429_detail = detail
                     continue
-                # No reset clock, so nothing here says whether the limit is on
-                # the credential or on one model. For a recognised soft-limit
-                # shape the repetition is the evidence: the window goes on this
-                # model and grows on the short ladder (60s up to 10m) instead of
-                # the credential's 600s -> 2h one. An unrecognised body gets the
-                # same 60s on one model, with no streak at all.
-                wait = max(1.0, reset_at - time.time()) if reset_at else 60.0
-                if reset_at is None and rate_limit_is_soft_shape(detail):
-                    wait = account.note_unscoped_rate(model)
-                    log("account %s: unscoped 429, parking '%s' for %.0fs "
-                        "(unscoped streak %d)"
-                        % (account.uid[:8], model, wait, account.unscoped_streak))
-                # Model-scoped: only this model is throttled for this account,
-                # so sibling models stay serviceable on the same credential.
-                account.note_error("HTTP 429 (model throttled)", model=model, until=reset_at,
-                                   cooldown=wait, detail=detail)
-                # 除了记冷却，还要把重置时刻交给后台探针：到点主动发一个最小
-                # 请求，把新一轮窗口的计时起点钉在那一刻（窗口按首次请求起算）。
-                #
-                # 「达到限额」的唯一标志是上游返回 6004（用户口径）：别的 429
-                # 即使带重置墙钟也不构成额度判定。这个事实跟窗口一起落盘，
-                # 于是**任何模型**（含国内版按积分计费的 deepseek-v4.1-flash）
-                # 都能保住"配额用尽 + 撞线时刻"，面板不会把它误写成一次临时
-                # 限流（issue #668）。凭证档的 model_caps 仍只覆盖免费模型：
-                # 那是限额联动的范围，与"这是不是配额用尽"是两件事。
-                is_cap = rate_limit_is_cap(detail)
-                cap_at = time.time() if is_cap else 0.0
-                if is_cap:
-                    account.model_cap_marks[model] = cap_at
-                schedule_window_probe(account, model, reset_at, cap=is_cap,
-                                      cap_at=cap_at)
-                if reset_at:
-                    # A cap with a reset clock is the one observable moment the
-                    # window budget can be measured from; the usage rows alone
-                    # lose it (only the last account of a retry batch keeps its
-                    # attribution). See note_limit_event().
-                    note_limit_event(account, model, reset_at)
-                    # 「达到限额」的唯一标志是上游返回 6004（用户口径）：别的
-                    # 429 即使带重置墙钟也不构成额度判定，不记 cap、不写盘。
-                    # 记录范围（免费模型）由 note_model_cap 把守——范围外的
-                    # 模型返回 False，重启后自动放开，不参与持久化禁用。
-                    if is_cap:
-                        try:
-                            if account.note_model_cap(model, reset_at):
-                                _save_account_caps(account, model, reset_at)
-                        except Exception as exc:
-                            log("account %s: model cap not persisted: %s"
-                                % (account.uid[:8], exc))
-                if auto_switch and _try_switch_product(account, model):
-                    # 换了身分就等于换了一条配额线：要把它从「已试过」拿掉，
-                    # 并清掉刚刚记下的模型冷却，否则下一轮回圈会找不到帐号。
-                    # keep_caps：6004 的禁用（仍在恢复期内）跨身分成立，不能
-                    # 被这次清理带走——真机实测它会让 6004 之后账号立刻又可用。
-                    tried.discard(account.uid)
+                if exc.code == 403:
                     try:
-                        account.clear_error(model=model, keep_caps=True)
+                        detail = read_http_error(exc, 600).decode("utf-8", "replace")
                     except Exception:
-                        pass
-                    if session_key and POOL:
-                        POOL.affinity.demote(session_key, account.uid)
-                    continue
-                log("account %s throttled on '%s' (429), retry in %ds"
-                    % (account.uid[:8], model, int(wait)))
-                if session_key and POOL:
-                    POOL.affinity.demote(session_key, account.uid)
-                last_error = exc
-                last_429 = exc
-                last_429_detail = detail
-                continue
-            if exc.code == 403:
-                try:
-                    detail = read_http_error(exc, 600).decode("utf-8", "replace")
-                except Exception:
-                    detail = ""
-                # 先分流：上游账号封禁（code 11140「账号存在异常行为，已被限制
-                # 使用」）是账号级的坏，降级提示词救不了。处置按社区复盘的红线
-                # 走：冷却这个账号（持久化）、记一次连坐事件，然后**停手**——
-                # 不再把同一条请求换到下一个号上继续打（默认，见
-                # RESTRICTED_403_ROTATE_MAX）。
-                if restriction_is_account_level(detail):
-                    account.note_restricted(detail=detail)
-                    _persist_restriction(account)
-                    log("account %s banned by upstream (403 11140), "
-                        "disabled until manually re-enabled (persisted)"
-                        % account.uid[:8])
+                        detail = ""
+                    # 先分流：上游账号封禁（code 11140「账号存在异常行为，已被限制
+                    # 使用」）是账号级的坏，降级提示词救不了。处置按社区复盘的红线
+                    # 走：冷却这个账号（持久化）、记一次连坐事件，然后**停手**——
+                    # 不再把同一条请求换到下一个号上继续打（默认，见
+                    # RESTRICTED_403_ROTATE_MAX）。
+                    if restriction_is_account_level(detail):
+                        account.note_restricted(detail=detail)
+                        _persist_restriction(account)
+                        log("account %s banned by upstream (403 11140), "
+                            "disabled until manually re-enabled (persisted)"
+                            % account.uid[:8])
+                        if session_key and POOL:
+                            POOL.affinity.demote(session_key, account.uid)
+                        last_error = exc
+                        last_403_detail = detail
+                        note_account_restriction(realm, account.uid)
+                        # 红线：解封前不换号继续打同一台设备。默认把原因交给客户端
+                        # 就停手，下一次请求自然会落到别的账号；不再把同一条请求
+                        # 原样复制到池里每个账号——那正是「一封全封」的放大器。
+                        # 需要旧行为（透明换号）时把 WB_RESTRICTED_403_ROTATE_MAX
+                        # 调大即可。
+                        if restricted_rotations >= RESTRICTED_403_ROTATE_MAX:
+                            break
+                        restricted_rotations += 1
+                        continue
+                    if rescue_allowed and is_channel_rejection(403, detail):
+                        if rescue_from_cache:
+                            CONTENT_RESCUE.invalidate(_current_rescue_key())
+                            rescue_from_cache = False
+                            rescue_stage = 0
+                            upstream_body = base_upstream_body
+                            tried.discard(account.uid)
+                            if pinned is None and pool_account(account.uid) is not None:
+                                refresh_uid = account.uid
+                            attempt -= 1
+                            log("upstream 403 (11-128) -> rescue cache hit invalidated, "
+                                "retrying raw on %s" % account.uid[:8])
+                            continue
+                        if rescue_stage < wb_rescue.MAX_RESCUE_STAGE:
+                            rescue_stage += 1
+                            upstream_body = wb_rescue.apply_rescue_stage(
+                                base_upstream_body, rescue_stage)
+                            tried.discard(account.uid)
+                            if pinned is None and pool_account(account.uid) is not None:
+                                refresh_uid = account.uid
+                            attempt -= 1
+                            log("upstream 403 (11-128) -> content rescue stage %d/%d (%s) on %s"
+                                % (rescue_stage, wb_rescue.MAX_RESCUE_STAGE,
+                                   wb_rescue.RESCUE_STAGE_LABELS.get(rescue_stage, ""),
+                                   account.uid[:8]))
+                            continue
+                    # Panel degrade.go: a content rejection in passthrough/append
+                    # mode is usually a system-prompt fingerprint false positive.
+                    # Switch to the minimal neutral prompt until next 00:00 CST
+                    # and retry this turn once; custom mode opted out.
+                    if (not degraded_retried
+                            and prompt_mode_config().get("mode") in ("passthrough", "append")):
+                        PROMPT_DEGRADE.trigger()
+                        degraded_retried = True
+                        upstream_body = build_upstream_body(payload)
+                        tried.discard(account.uid)
+                        log("upstream 403 (content review) -> degraded prompt retry")
+                        continue
+                    log("upstream 403 for '%s' (content review), passing through" % model)
                     if session_key and POOL:
                         POOL.affinity.demote(session_key, account.uid)
                     last_error = exc
                     last_403_detail = detail
-                    note_account_restriction(realm, account.uid)
-                    # 红线：解封前不换号继续打同一台设备。默认把原因交给客户端
-                    # 就停手，下一次请求自然会落到别的账号；不再把同一条请求
-                    # 原样复制到池里每个账号——那正是「一封全封」的放大器。
-                    # 需要旧行为（透明换号）时把 WB_RESTRICTED_403_ROTATE_MAX
-                    # 调大即可。
-                    if restricted_rotations >= RESTRICTED_403_ROTATE_MAX:
-                        break
-                    restricted_rotations += 1
-                    continue
-                # Panel degrade.go: a content rejection in passthrough/append
-                # mode is usually a system-prompt fingerprint false positive.
-                # Switch to the minimal neutral prompt until next 00:00 CST
-                # and retry this turn once; custom mode opted out.
-                if (not degraded_retried
-                        and prompt_mode_config().get("mode") in ("passthrough", "append")):
-                    PROMPT_DEGRADE.trigger()
-                    degraded_retried = True
-                    upstream_body = build_upstream_body(payload)
-                    tried.discard(account.uid)
-                    log("upstream 403 (content review) -> degraded prompt retry")
-                    continue
-                log("upstream 403 for '%s' (content review), passing through" % model)
-                if session_key and POOL:
-                    POOL.affinity.demote(session_key, account.uid)
-                last_error = exc
-                last_403_detail = detail
-                break
-            if exc.code == 402:
-                try:
-                    detail = read_http_error(exc, 400).decode("utf-8", "replace")
-                except Exception:
-                    detail = ""
-                account.note_balance_cooled(detail or "HTTP 402 (insufficient credits)")
-                log("account %s out of credits (402), parked until 04:00"
-                    % account.uid[:8])
-                if session_key and POOL:
-                    POOL.affinity.demote(session_key, account.uid)
-                last_error = exc
-                continue
-            if exc.code == 401:
-                if session_key and POOL:
-                    POOL.affinity.demote(session_key, account.uid)
-                if account.uid not in refreshed:
-                    refreshed.add(account.uid)
+                    break
+                if exc.code == 402:
                     try:
-                        refreshed_ok = account.refresh()
-                    except Exception as refresh_exc:
-                        refreshed_ok = False
-                        log("account %s: token refresh after 401 failed: %s"
-                            % (account.uid[:8], exc_detail(refresh_exc, 160)))
-                    if refreshed_ok:
-                        log("account %s: HTTP 401, token refreshed; retrying the same account"
-                            % account.uid[:8])
-                        tried.discard(account.uid)
-                        refresh_uid = account.uid
+                        detail = read_http_error(exc, 400).decode("utf-8", "replace")
+                    except Exception:
+                        detail = ""
+                    account.note_balance_cooled(detail or "HTTP 402 (insufficient credits)")
+                    log("account %s out of credits (402), parked until 04:00"
+                        % account.uid[:8])
+                    if session_key and POOL:
+                        POOL.affinity.demote(session_key, account.uid)
+                    last_error = exc
+                    continue
+                if exc.code == 401:
+                    account.auth_failed_401 = True
+                    if session_key and POOL:
+                        POOL.affinity.demote(session_key, account.uid)
+                    if account.uid not in refreshed:
+                        refreshed.add(account.uid)
+                        try:
+                            refreshed_ok = account.refresh()
+                        except Exception as refresh_exc:
+                            refreshed_ok = False
+                            log("account %s: token refresh after 401 failed: %s"
+                                % (account.uid[:8], exc_detail(refresh_exc, 160)))
+                        if refreshed_ok:
+                            log("account %s: HTTP 401, token refreshed; retrying the same account"
+                                % account.uid[:8])
+                            tried.discard(account.uid)
+                            refresh_uid = account.uid
+                            last_error = exc
+                            continue
+                    log("account %s rejected (HTTP 401), rotating" % account.uid[:8])
+                    account.note_error("HTTP 401",
+                                       cooldown=60,
+                                       single_account=(total <= 1))
+                    last_error = exc
+                    continue
+                if exc.code == 400:
+                    raw_400 = read_http_error(exc, 2048)
+                    if getattr(exc, "wb_body", None) is None:
+                        exc.wb_body = raw_400
+                    detail_400 = raw_400.decode("utf-8", "replace")
+                    if rescue_allowed and is_channel_rejection(400, detail_400):
+                        if rescue_from_cache:
+                            CONTENT_RESCUE.invalidate(_current_rescue_key())
+                            rescue_from_cache = False
+                            rescue_stage = 0
+                            upstream_body = base_upstream_body
+                            tried.discard(account.uid)
+                            if pinned is None and pool_account(account.uid) is not None:
+                                refresh_uid = account.uid
+                            attempt -= 1
+                            log("upstream 400 (11-128) -> rescue cache hit invalidated, "
+                                "retrying raw on %s" % account.uid[:8])
+                            continue
+                        if rescue_stage < wb_rescue.MAX_RESCUE_STAGE:
+                            rescue_stage += 1
+                            upstream_body = wb_rescue.apply_rescue_stage(
+                                base_upstream_body, rescue_stage)
+                            tried.discard(account.uid)
+                            if pinned is None and pool_account(account.uid) is not None:
+                                refresh_uid = account.uid
+                            attempt -= 1
+                            log("upstream 400 (11-128) -> content rescue stage %d/%d (%s) on %s"
+                                % (rescue_stage, wb_rescue.MAX_RESCUE_STAGE,
+                                   wb_rescue.RESCUE_STAGE_LABELS.get(rescue_stage, ""),
+                                   account.uid[:8]))
+                            continue
+                    # A 400 is passed through unchanged. `11158` (model not allowed
+                    # for this user type) used to be recorded here for the model
+                    # catalogue label; the tier map from `/v3/config` now drives
+                    # both the scheduler and that label, so the request never gets
+                    # this far for a gated model.
+                    #
+                    # `raise` skips the slot release after the loop, so hand the
+                    # concurrency seat back first: without this the account stays
+                    # "serving 1 request" forever and every later pick skips it
+                    # (`account_max_concurrent=1` makes one leaked seat fatal).
+                    if slot_held is not None:
+                        account_slot_release(slot_held)
+                        slot_held = None
+                    raise
+                if exc.code >= 500:
+                    detail = http_error_detail(exc)
+                    code = upstream_error_code(detail)
+                    if str(code) in REQUEST_SCOPED_ERROR_CODES:
+                        if slot_held is not None:
+                            account_slot_release(slot_held)
+                            slot_held = None
+                        exc.code = 400
+                        raise
+                    if (code in MODEL_SCOPED_ERROR_CODES
+                            and not model_scoped_errors_penalize_account()):
+                        # A bad model name must not take the whole pool down. The
+                        # body says this is the model/service, not the credential;
+                        # stop rotating and hand the upstream body back unchanged.
+                        log("upstream %s for '%s' (code %s, model-scoped); "
+                            "not charging the account"
+                            % (exc.code, model, code))
                         last_error = exc
+                        break
+                    # 一切服务端 5xx（含上游自定义的 550 这类）都按瞬时故障轮转，
+                    # 不在已知清单里的也不能把错误原样甩回客户端——换号是默认，
+                    # 全试完才交出去。
+                    transient_hits += 1
+                    if egress_backoff and exc.code in (502, 503, 504):
+                        # Gateway-side blips (502/503/504) say the path is unhappy,
+                        # not the credential: charge the egress and back off for
+                        # seconds (issue #271). 500 stays on the account - it can be
+                        # a real fault tied to this credential and needs another look
+                        # before it is moved off the breaker.
+                        wait = charge_egress(chat_url, account.proxy)
+                        log("upstream %s for '%s', backing off the egress %.1fs"
+                            % (exc.code, model, wait))
+                        if session_key and POOL:
+                            POOL.affinity.demote(session_key, account.uid)
+                        last_error = exc
+                        time.sleep(min(wait, EGRESS_SLEEP_MAX))
                         continue
-                log("account %s rejected (HTTP 401), rotating" % account.uid[:8])
-                account.note_error("HTTP 401",
-                                   cooldown=60,
-                                   single_account=(total <= 1))
-                last_error = exc
-                continue
-            if exc.code == 400:
-                # A 400 is passed through unchanged. `11158` (model not allowed
-                # for this user type) used to be recorded here for the model
-                # catalogue label; the tier map from `/v3/config` now drives
-                # both the scheduler and that label, so the request never gets
-                # this far for a gated model.
-                #
-                # `raise` skips the slot release after the loop, so hand the
-                # concurrency seat back first: without this the account stays
-                # "serving 1 request" forever and every later pick skips it
-                # (`account_max_concurrent=1` makes one leaked seat fatal).
+                    charge_account(account, "HTTP %d" % exc.code, unknown=False)
+                    log("upstream %s for '%s' (code %s), retrying (fails=%d)"
+                        % (exc.code, model, code if code is not None else "-",
+                           account.fails))
+                    if session_key and POOL:
+                        POOL.affinity.demote(session_key, account.uid)
+                    last_error = exc
+                    continue
+                # Same leak as the 400 branch above: an unhandled status (e.g. 404
+                # from a wrong chat path) escapes the loop, so release the seat
+                # before unwinding.
                 if slot_held is not None:
                     account_slot_release(slot_held)
                     slot_held = None
                 raise
-            if exc.code >= 500:
-                detail = http_error_detail(exc)
-                code = upstream_error_code(detail)
-                if str(code) in REQUEST_SCOPED_ERROR_CODES:
-                    if slot_held is not None:
-                        account_slot_release(slot_held)
-                        slot_held = None
-                    exc.code = 400
-                    raise
-                if (code in MODEL_SCOPED_ERROR_CODES
-                        and not model_scoped_errors_penalize_account()):
-                    # A bad model name must not take the whole pool down. The
-                    # body says this is the model/service, not the credential;
-                    # stop rotating and hand the upstream body back unchanged.
-                    log("upstream %s for '%s' (code %s, model-scoped); "
-                        "not charging the account"
-                        % (exc.code, model, code))
+            except Exception as exc:
+                if wb_accounts.is_tls_verify_error(exc):
+                    # One attempt is enough: the chain is the same for every
+                    # account, and retrying only multiplies the failed handshakes.
                     last_error = exc
                     break
-                # 一切服务端 5xx（含上游自定义的 550 这类）都按瞬时故障轮转，
-                # 不在已知清单里的也不能把错误原样甩回客户端——换号是默认，
-                # 全试完才交出去。
-                transient_hits += 1
-                if egress_backoff and exc.code in (502, 503, 504):
-                    # Gateway-side blips (502/503/504) say the path is unhappy,
-                    # not the credential: charge the egress and back off for
-                    # seconds (issue #271). 500 stays on the account - it can be
-                    # a real fault tied to this credential and needs another look
-                    # before it is moved off the breaker.
-                    wait = charge_egress(chat_url, account.proxy)
-                    log("upstream %s for '%s', backing off the egress %.1fs"
-                        % (exc.code, model, wait))
-                    if session_key and POOL:
-                        POOL.affinity.demote(session_key, account.uid)
-                    last_error = exc
-                    time.sleep(min(wait, EGRESS_SLEEP_MAX))
-                    continue
-                charge_account(account, "HTTP %d" % exc.code, unknown=False)
-                log("upstream %s for '%s' (code %s), retrying (fails=%d)"
-                    % (exc.code, model, code if code is not None else "-",
-                       account.fails))
                 if session_key and POOL:
                     POOL.affinity.demote(session_key, account.uid)
-                last_error = exc
-                continue
-            # Same leak as the 400 branch above: an unhandled status (e.g. 404
-            # from a wrong chat path) escapes the loop, so release the seat
-            # before unwinding.
-            if slot_held is not None:
-                account_slot_release(slot_held)
-                slot_held = None
-            raise
-        except Exception as exc:
-            if wb_accounts.is_tls_verify_error(exc):
-                # One attempt is enough: the chain is the same for every
-                # account, and retrying only multiplies the failed handshakes.
-                last_error = exc
-                break
-            if session_key and POOL:
-                POOL.affinity.demote(session_key, account.uid)
-            if looks_like_local_network(exc):
-                # 本机没网：不记账。账号没发出去一个字节，这笔不该算它的；
-                # 断网期间每次都记的话，网络一恢复池子里全是冷却中的账号。
-                # 也不能只 break——网络抖动几秒很常见，先原地重试几轮。
-                local_net_hits += 1
-                if local_net_hits == 1:
-                    log("local network looks down (%s); not charging any account"
-                        % exc_detail(exc))
-                last_error = exc
-                time.sleep(min(0.3 * local_net_hits, 1.5))
-                continue
-            if is_transient(exc):
-                transient_hits += 1
-                if egress_backoff:
-                    # A transport blip is the path's problem, not the account's:
-                    # charge the egress and back off for seconds (issue #271).
-                    # The account's fails/degrade counters are left alone, so a
-                    # few seconds of flakiness no longer parks healthy accounts.
-                    wait = charge_egress(chat_url, account.proxy)
-                    log("account %s: upstream connection hiccup for '%s' (%s), "
-                        "backing off the egress %.1fs"
-                        % (account.uid[:8], model, exc_detail(exc), wait))
+                if looks_like_local_network(exc):
+                    # 本机没网：不记账。账号没发出去一个字节，这笔不该算它的；
+                    # 断网期间每次都记的话，网络一恢复池子里全是冷却中的账号。
+                    # 也不能只 break——网络抖动几秒很常见，先原地重试几轮。
+                    local_net_hits += 1
+                    if local_net_hits == 1:
+                        log("local network looks down (%s); not charging any account"
+                            % exc_detail(exc))
                     last_error = exc
-                    time.sleep(min(wait, EGRESS_SLEEP_MAX))
+                    time.sleep(min(0.3 * local_net_hits, 1.5))
                     continue
-                charge_account(account, "connection: %s" % exc_detail(exc, 120),
-                               unknown=True)
-                # 带上 UID：这一行同时是一次扣分（连续 3 次就把账号熔断 30
-                # 分钟），不写清楚是谁挨的这一下，事后只能看着一串 hiccup 猜
-                # 是哪几个账号被关掉、池子为什么突然空了。
-                log("account %s: upstream connection hiccup for '%s' (%s), "
-                    "retrying (degrade=%d)"
-                    % (account.uid[:8], model, exc_detail(exc), account.degrade_count))
+                if is_transient(exc):
+                    transient_hits += 1
+                    if egress_backoff:
+                        # A transport blip is the path's problem, not the account's:
+                        # charge the egress and back off for seconds (issue #271).
+                        # The account's fails/degrade counters are left alone, so a
+                        # few seconds of flakiness no longer parks healthy accounts.
+                        wait = charge_egress(chat_url, account.proxy)
+                        log("account %s: upstream connection hiccup for '%s' (%s), "
+                            "backing off the egress %.1fs"
+                            % (account.uid[:8], model, exc_detail(exc), wait))
+                        last_error = exc
+                        time.sleep(min(wait, EGRESS_SLEEP_MAX))
+                        continue
+                    charge_account(account, "connection: %s" % exc_detail(exc, 120),
+                                   unknown=True)
+                    # 带上 UID：这一行同时是一次扣分（连续 3 次就把账号熔断 30
+                    # 分钟），不写清楚是谁挨的这一下，事后只能看着一串 hiccup 猜
+                    # 是哪几个账号被关掉、池子为什么突然空了。
+                    log("account %s: upstream connection hiccup for '%s' (%s), "
+                        "retrying (degrade=%d)"
+                        % (account.uid[:8], model, exc_detail(exc), account.degrade_count))
+                    last_error = exc
+                    time.sleep(min(0.6 * transient_hits, 2.0))
+                    continue
+                charge_account(account, str(exc)[:120], unknown=True)
+                account.note_error(str(exc)[:120], cooldown=60, single_account=(total <= 1))
+                # 这一类失败以前是静默的：账号被记一笔 + 冷却 3/60 秒，日志里一个字
+                # 都没有。于是「账号不断冷却、可面板测试又是绿的」在生产上只能靠猜
+                # ——池子空了的报错只说得清「谁在冷却」，说不清「是谁把它记成冷却的」。
+                # 把 uid、异常原文与刚设的冷却时长打出来，下次对上号就能直接定位。
+                log("account %s: %s, cooling %.0fs (fails=%d, ready=%d)"
+                    % (account.uid[:8], exc_detail(exc, 160),
+                       3.0 if total <= 1 else 60.0, account.fails, total))
                 last_error = exc
-                time.sleep(min(0.6 * transient_hits, 2.0))
                 continue
-            charge_account(account, str(exc)[:120], unknown=True)
-            account.note_error(str(exc)[:120], cooldown=60, single_account=(total <= 1))
-            # 这一类失败以前是静默的：账号被记一笔 + 冷却 3/60 秒，日志里一个字
-            # 都没有。于是「账号不断冷却、可面板测试又是绿的」在生产上只能靠猜
-            # ——池子空了的报错只说得清「谁在冷却」，说不清「是谁把它记成冷却的」。
-            # 把 uid、异常原文与刚设的冷却时长打出来，下次对上号就能直接定位。
-            log("account %s: %s, cooling %.0fs (fails=%d, ready=%d)"
-                % (account.uid[:8], exc_detail(exc, 160),
-                   3.0 if total <= 1 else 60.0, account.fails, total))
-            last_error = exc
-            continue
+        # Model 6004 fallback loop: hop at most MAX_FALLBACK_HOPS times when
+        # 6004 / quota cap exhausted the current model across eligible accounts.
+        if slot_held is not None:
+            account_slot_release(slot_held)
+            slot_held = None
+        can_fallback = (
+            fb_enabled
+            and fallback_hops < wb_model_fallback.MAX_FALLBACK_HOPS
+            and not last_403_detail
+            and (saw_6004
+                 or (last_429 is not None and rate_limit_is_cap(last_429_detail))
+                 or (last_error is None and realm_model_throttled(realm, model)[0]))
+        )
+        next_model = _pick_fallback_model(model, visited_models) if can_fallback else ""
+        if not next_model:
+            break
+        fallback_hops += 1
+        visited_models.add(next_model)
+        log("model '%s' hit 6004 / quota cap -> falling back to '%s' (hop %d/%d)"
+            % (model, next_model, fallback_hops, wb_model_fallback.MAX_FALLBACK_HOPS))
+        model = next_model
+        base_upstream_body = dict(base_upstream_body, model=model)
+        ready_total = _texts_count_ready(model)
+        total = 1 if pinned is not None else max(1, ready_total)
+        max_attempts = (1 if pinned is not None else
+                        max(2, total) + 1 + (MAX_PRODUCT_SWITCHES if auto_switch else 0))
+        tried.clear()
+        busy.clear()
+        refresh_uid = None
+        attempt = 0
+        last_error = None
+        last_429 = None
+        last_429_detail = ""
+        last_403_detail = ""
+        saw_6004 = False
+        transient_hits = 0
+        local_net_hits = 0
+        degraded_retried = False
+        _prepare_model_body()
+        continue
     # 循环可能从 break 退出（TLS 校验失败、已知硬错误），这时本轮占的名额还在
     # 手上；成功路径已经在 return 前把它交给响应对象并置空，所以这里释放是安全的。
     if slot_held is not None:
@@ -23104,6 +23557,57 @@ def stream_responses_events(upstream, model, holder):
 # ---------------------------------------------------------------------------
 # HTTP layer
 # ---------------------------------------------------------------------------
+def _accepts_gzip(header_value):
+    """Accept-Encoding 里是否明确接受 gzip（q=0 视为拒绝）。
+
+    只找 gzip 这一项：面板首页只需要决定「压不压」，不需要做内容协商的
+    优先级排序；没写 gzip 或写了 q=0 就按不接受处理，退回原始字节。
+    """
+    for part in str(header_value or "").split(","):
+        token, _, params = part.partition(";")
+        if token.strip().lower() != "gzip":
+            continue
+        quality = 1.0
+        for param in params.split(";"):
+            name, _, value = param.partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    quality = float(value.strip())
+                except ValueError:
+                    quality = 0.0
+        return quality > 0
+    return False
+
+
+_DASHBOARD_GZIP_LOCK = threading.Lock()
+# 首页压缩体按身份表示的校验符缓存：文件 / 面板语言 / 默认出口不变时，
+# 那份 1.6MB 的 HTML 只在第一次被 gzip 客户端请求时压一次。
+_DASHBOARD_GZIP_CACHE = {}
+
+
+def _dashboard_gzip(etag, body):
+    """把首页压成 gzip 字节；压缩失败返回 None，调用方退回未压缩。"""
+    with _DASHBOARD_GZIP_LOCK:
+        cached = _DASHBOARD_GZIP_CACHE.get(etag)
+    if cached is not None:
+        return cached
+    try:
+        # 用 GzipFile 而不是 gzip.compress(..., mtime=0)：后者到 3.11 才接受
+        # mtime，而本仓库要兼容 3.9。mtime=0 让同一份输入产出稳定字节。
+        buffer = io.BytesIO()
+        with gzip.GzipFile(fileobj=buffer, mode="wb", compresslevel=6,
+                           mtime=0) as out:
+            out.write(body)
+        packed = buffer.getvalue()
+    except Exception:
+        return None
+    with _DASHBOARD_GZIP_LOCK:
+        if len(_DASHBOARD_GZIP_CACHE) >= 4:
+            _DASHBOARD_GZIP_CACHE.clear()
+        _DASHBOARD_GZIP_CACHE[etag] = packed
+    return packed
+
+
 def _if_none_match_hit(header_value, etag):
     """If-None-Match 头是否命中给定的 ETag。
 
@@ -23338,7 +23842,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/2.2.9"
+    server_version = "wb-proxy/2.3.3"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。
@@ -24168,7 +24672,25 @@ class Handler(BaseHTTPRequestHandler):
         _PINNED.account = account
         return True
 
+    def _reject_blacklisted_ip(self):
+        """Return 403 ip_blocked at entry without touching accounts or usage logs."""
+        if not _ip_blacklist_networks():
+            return False
+        path = str(getattr(self, "path", "") or "").split("?", 1)[0]
+        if is_ip_blacklist_exempt(path):
+            return False
+        peer_ip = (self.client_address[0]
+                   if getattr(self, "client_address", None) else "")
+        client_ip = client_ip_of(peer_ip, getattr(self, "headers", None))
+        if ip_is_blacklisted(client_ip):
+            self._error(403, "access denied: ip blocked", "ip_blocked")
+            return True
+        return False
+
     def do_OPTIONS(self):
+        reject_ip = getattr(self, "_reject_blacklisted_ip", None)
+        if reject_ip is not None and reject_ip():
+            return
         self._strip_pinned_prefix_only()
         self.send_response(204)
         if cors_origin_allowed(self.path):
@@ -24178,6 +24700,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
     def do_GET(self):
+        reject_ip = getattr(self, "_reject_blacklisted_ip", None)
+        if reject_ip is not None and reject_ip():
+            return
         if not self._apply_pinned_route():
             return
         parsed = urlparse(self.path)
@@ -24203,6 +24728,7 @@ class Handler(BaseHTTPRequestHandler):
         is_text_route = path in (
             "/v1/models", "/models", "/v1/balance-summary",
             "/usage", "/v1/usage", "/usage/recent", "/usage/analytics",
+            "/usage/model-credit-trend",
             "/usage/by-account", "/usage/remaining", "/usage/perf",
             "/usage/timeseries", "/usage/board", "/activity/history",
         )
@@ -24282,6 +24808,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_accounts_login_poll(query)
         if path == "/usage/analytics":
             return self._get_usage_analytics(query)
+        if path == "/usage/model-credit-trend":
+            return self._get_model_credit_trend(query)
         if path == "/usage/board":
             return self._get_usage_board(query)
         if path == "/usage/by-account":
@@ -25285,13 +25813,43 @@ class Handler(BaseHTTPRequestHandler):
             lambda: usage_analytics_etag(realm=req_realm, range=req_range,
                                          since=req_since, until=req_until))
 
+    def _get_model_credit_trend(self, query):
+        if not self._authorized():
+            return
+        realm = (query.get("realm") or [CURRENT_REALM])[0]
+        period, since, until = range_query(query)
+        try:
+            if realm not in ("intl", "cn", "codearts"):
+                raise ValueError
+            if period is None:
+                days = int((query.get("days") or ["14"])[0])
+                if days not in _MODEL_CREDIT_TREND_DAYS:
+                    raise ValueError
+                bounds = {"days": days}
+            else:
+                if period not in _USAGE_BOARD_RANGES:
+                    raise ValueError
+                lo, hi = _usage_board_window(period, since, until, time.time())
+                for value in (lo, hi):
+                    if value is not None:
+                        date.fromisoformat(wb_time.day_key(value))
+                bounds = {"since": lo, "until": hi, "rolling": period in ("d3", "d30")}
+        except (ValueError, OverflowError, OSError):
+            return self._error(400, "Invalid credit trend range or realm", "invalid_request_error")
+        try:
+            result = model_credit_trend(realm, **bounds)
+        except Exception as exc:
+            log("model credit trend read failed: %s" % type(exc).__name__, level="WARN")
+            return self._error(500, "Could not read model credit trend", "server_error")
+        return self._json_panel(200, result)
+
     def _get_usage_board(self, query):
         if not self._authorized():
             return
         if USAGE_BOARD is None:
             return self._error(503, "Usage dashboard is starting", "server_error")
         period, since, until = range_query(query)
-        period = period if period in ("today", "d3", "week", "month", "d30", "all", "custom") else "today"
+        period = period if period in _USAGE_BOARD_RANGES else "today"
         if period != "custom":
             since = until = None
         else:
@@ -25584,33 +26142,13 @@ class Handler(BaseHTTPRequestHandler):
         return self._error(404, "no such key", "invalid_request_error")
 
     def _dashboard(self):
-        try:
-            with open(DASHBOARD_HTML, "rb") as fh:
-                body = fh.read()
-        except Exception as exc:
-            return self._error(500, f"dashboard.html unavailable: {exc}")
-        # The static file carries a placeholder; replace it with the instance
-        # default so the first paint already uses the right language.
+        # 注入值先定下来：ETag 覆盖它们，而 304 校验要在读文件之前完成——
+        # 否则每次「只是回来校验一下」的打开都要白读一遍 1.6MB。
         language = wb_settings.ui_language(ACCOUNTS_DIR)
-        body = body.replace(
-            b'data-ui-language="__WB_UI_LANGUAGE__"',
-            ('data-ui-language="%s"' % language).encode("utf-8"),
-        )
         # Snapshot the persisted exit for the first paint and for the ETag.
         # The view selector follows its own state, including ?view= overrides.
         realm = CURRENT_REALM
         realm_label = {"codearts": "CodeArts", "cn": "国内版"}.get(realm)
-        if realm_label:
-            body = body.replace(b'data-gateway-realm="intl"',
-                                ('data-gateway-realm="%s"' % realm).encode("ascii"), 1)
-            body = body.replace(
-                '<span id="headerRealmName">国际版</span>'.encode("utf-8"),
-                ('<span id="headerRealmName">%s</span>' % realm_label).encode("utf-8"), 1)
-        # 面板首页是纯静态资源（服务端逐字节原样发出、不含任何机密），所以可以
-        # 允许浏览器存储副本、每次打开再回源校验：校验命中回 304（无 body），
-        # 省下整页（约 470KB）的重复下载，手机 / Tailscale 远程访问体感最明显。
-        #
-        # 文件、面板语言或默认出口任一变化时，浏览器都要重新读取首页。
         etag = None
         try:
             st = os.stat(DASHBOARD_HTML)
@@ -25621,15 +26159,22 @@ class Handler(BaseHTTPRequestHandler):
             # stat 取不到（或时间戳无法表示）不是致命错误：退化为一律按普通
             # 200 处理，只是这一次没有条件请求支持，绝不让面板页本身打不开。
             etag = None
+        # 传输侧再叠一层 gzip：页面本身不动、不压缩源文件，只在浏览器接受时发
+        # 压缩体。gzip 变体与原始字节是两份不同的表示，所以它的校验符带 -gzip
+        # 后缀，两种编码的 304 校验互不串用；Vary 让沿途缓存分开存。
+        use_gzip = _accepts_gzip(self.headers.get("Accept-Encoding"))
+        response_etag = etag
+        if etag is not None and use_gzip:
+            response_etag = etag[:-1] + '-gzip"'
         # 只认 If-None-Match，不发送、也不理会 If-Modified-Since。Last-Modified
         # 只能描述文件的 mtime，而响应体还取决于语言：日期无法表达这个输入，
         # 一旦发布出去，偏好日期的客户端就会拿它校验，语言一变就拿到过期的
         # 304。ETag 覆盖全部输入、单靠它就足够完备，所以干脆不提供日期——
         # 不发布它，客户端就没有用它的理由（RFC 7232 §2.2 里 Last-Modified 只是
         # SHOULD，响应体并非单一文件、没有可一致表达的修改日期，只发 ETag 完备）。
-        if etag is not None:
+        if response_etag is not None:
             inm = self.headers.get("If-None-Match")
-            if inm is not None and _if_none_match_hit(inm, etag):
+            if inm is not None and _if_none_match_hit(inm, response_etag):
                 # 304 不带 body：浏览器手里已有一份，一个字节都不用再传。也不带
                 # Content-Length：304 按 RFC 7230 §3.3.3 在空行处结束，再报全量
                 # 长度反而会诱使客户端 / 代理等待一个永远不会来的 body。校验符和
@@ -25637,21 +26182,55 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(304)
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("X-Robots-Tag", "noindex, nofollow")
-                self.send_header("ETag", etag)
+                self.send_header("Vary", "Accept-Encoding")
+                self.send_header("ETag", response_etag)
                 self.end_headers()
                 return
+        try:
+            with open(DASHBOARD_HTML, "rb") as fh:
+                body = fh.read()
+        except Exception as exc:
+            return self._error(500, f"dashboard.html unavailable: {exc}")
+        # The static file carries a placeholder; replace it with the instance
+        # default so the first paint already uses the right language.
+        body = body.replace(
+            b'data-ui-language="__WB_UI_LANGUAGE__"',
+            ('data-ui-language="%s"' % language).encode("utf-8"),
+        )
+        if realm_label:
+            body = body.replace(b'data-gateway-realm="intl"',
+                                ('data-gateway-realm="%s"' % realm).encode("ascii"), 1)
+            body = body.replace(
+                '<span id="headerRealmName">国际版</span>'.encode("utf-8"),
+                ('<span id="headerRealmName">%s</span>' % realm_label).encode("utf-8"), 1)
+        # 面板首页是纯静态资源（服务端逐字节原样发出、不含任何机密），所以可以
+        # 允许浏览器存储副本、每次打开再回源校验：校验命中回 304（无 body），
+        # 省下整页的重复下载，手机 / Tailscale 远程访问体感最明显。
+        payload = body
+        content_encoding = None
+        if use_gzip:
+            packed = _dashboard_gzip(etag or ("anon-%d" % len(body)), body)
+            if packed is not None:
+                payload = packed
+                content_encoding = "gzip"
+        if content_encoding is None and etag is not None:
+            # 压缩失败退回原始字节：校验符也得退回身份表示的那一个。
+            response_etag = etag
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(payload)))
+        if content_encoding:
+            self.send_header("Content-Encoding", content_encoding)
+        self.send_header("Vary", "Accept-Encoding")
         self.send_header("X-Robots-Tag", "noindex, nofollow")
         # no-cache 而不是 no-store：允许存储，但每次使用前必须回源校验；配合
         # 上面的校验符，校验命中的代价是一次 304 而不是整页约 470KB。不加
         # max-age：没有它浏览器每次打开都会校验，应用更新后新版页面立即生效。
         self.send_header("Cache-Control", "no-cache")
-        if etag is not None:
-            self.send_header("ETag", etag)
+        if response_etag is not None:
+            self.send_header("ETag", response_etag)
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(payload)
     def _read_chunked_body(self, max_bytes=MAX_PAYLOAD_BYTES):
         """Decode a Transfer-Encoding: chunked body into bytes.
 
@@ -26763,6 +27342,11 @@ class Handler(BaseHTTPRequestHandler):
         prompt = payload.get("prompt")
         if not isinstance(prompt, str) or prompt.strip() == "":
             raise wb_media.MediaError("INVALID_ARGS", "prompt 必填，且必须是非空字符串")
+        requested = payload.get("model")
+        if isinstance(requested, str) and requested.strip():
+            blocked = self._key_model_error(requested.strip())
+            if blocked:
+                raise wb_media.MediaError("NO_MEDIA_MODEL", blocked)
         models = self._media_catalog(realm)
         tag = (wb_media.TAG_IMAGE_TO_IMAGE if kind == "edit"
                else wb_media.TAG_TEXT_TO_IMAGE)
@@ -27067,6 +27651,12 @@ class Handler(BaseHTTPRequestHandler):
                 % store.pending_count()))
         try:
             realm = self._media_realm(config)
+            requested = payload.get("model")
+            if isinstance(requested, str) and requested.strip():
+                blocked = self._key_model_error(requested.strip())
+                if blocked:
+                    return self._media_error(
+                        wb_media.MediaError("NO_MEDIA_MODEL", blocked))
             models = self._media_catalog(realm)
             # 参考素材也算"有输入图"：选模型要按 image-to-video 那一组走。
             ref_images = wb_media._reference_list(payload, "reference_images")
@@ -28369,16 +28959,39 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(raw, dict):
                 return self._error(400, "codearts must be an object",
                                    "invalid_request_error")
+            before = wb_codearts.load_config(ACCOUNTS_DIR)
             try:
                 wb_codearts.save_config(ACCOUNTS_DIR, raw)
             except ValueError as exc:
                 return self._error(400, str(exc), "invalid_request_error")
-            wb_codearts.invalidate_models()
+            # 只有模型目录相关的开关变了才清缓存。以前无条件 invalidate_models()，
+            # 调个冷却秒数 / 超时也会把每个账号的模型目录清空，下一次
+            # /v1/models 重新打三路上游发现——纯粹白付上游请求。
+            after = wb_codearts.load_config(ACCOUNTS_DIR)
+            if (before.get("enabled") != after.get("enabled")
+                    or before.get("models_ttl_seconds") != after.get("models_ttl_seconds")
+                    or before.get("benefit_auto_claim") != after.get("benefit_auto_claim")):
+                wb_codearts.invalidate_models()
             wb_codearts.invalidate_overview()
             reply["codearts"] = wb_codearts.masked_config(ACCOUNTS_DIR)
             if reconcile_codearts_realm():
                 reply["warning"] = ("CodeArts 出口已停用，默认出口已切回国际版；"
                                     "绑定 CodeArts 的 Key 需要改绑后才能继续使用。")
+        if "model_fallback" in payload:
+            raw = payload.get("model_fallback")
+            try:
+                reply["model_fallback"] = wb_settings.set_model_fallback_config(
+                    ACCOUNTS_DIR, raw)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+        if "ip_blacklist" in payload:
+            raw = payload.get("ip_blacklist")
+            try:
+                reply["ip_blacklist"] = wb_settings.set_ip_blacklist(
+                    ACCOUNTS_DIR, raw)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            invalidate_ip_blacklist_cache()
         new_key = payload.get("api_key")
         if new_key is not None:
             new_key = str(new_key).strip()
@@ -29041,6 +29654,16 @@ class Handler(BaseHTTPRequestHandler):
             status, html = wb_codearts.oauth_callback_get(cfg, query)
         except Exception as exc:
             status, html = 400, "<h3>登录失败：%s</h3>" % exc
+        if status in (301, 302, 303, 307, 308):
+            # portal 的登录链路要求这次回调真的 3xx 跳回 redirect。用
+            # 200 + meta refresh 会把链路停在半路，第二次带 code 的回调
+            # 就不会来了——用户只能手工拼 URL 才能登录。
+            self.send_response(status)
+            self.send_header("Location", html)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
         raw = ("<!doctype html><meta charset=\"utf-8\"><body style=\"font-family:sans-serif;"
                "padding:32px;line-height:1.7\">" + html + "</body>").encode("utf-8")
         self.send_response(status)
@@ -30984,6 +31607,9 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def do_POST(self):
+        reject_ip = getattr(self, "_reject_blacklisted_ip", None)
+        if reject_ip is not None and reject_ip():
+            return
         if not self._apply_pinned_route():
             return
         path = self.path.split("?")[0]
