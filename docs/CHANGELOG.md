@@ -1,3 +1,13 @@
+## v2.3.8
+
+- **新增 WorkBuddy 云端 `agentic_search` 搜索后端（[PR #59](https://github.com/niyouqianma/workbuddy2api-hub/pull/59) / [#58](https://github.com/niyouqianma/workbuddy2api-hub/issues/58)，感谢 [@Swcmb](https://github.com/Swcmb)）**：
+  - `wb_webgateway` 新增 [`wb_webgateway/providers/agentic.py`](../wb_webgateway/providers/agentic.py) provider，对接 `/agenttool/v1/agentic_search` SSE 多步深度检索并将带引用的综述与来源映射为 `ir.result_item`（综述正文仅挂首条，避免按来源条数复制翻倍）；SSE 帧切分、`<selected-refs>` 清洗、来源提取与截断移植自 DSH-Workbuddy-WebSearch（MIT 许可保留署名）。
+  - 支持显式 `realm` 绑定与 Key 账号白名单透传，按 registry 规则换号与冷却；`TIMEOUT_BOUNDS` 补齐 `agentic` 缺省/上限（120s / 300s），默认关闭，面板「搜索后端」新增「云端深度检索」开关（三语文案与 `release/portable.txt` 同步），附 [`tests/_test_agentic_provider.py`](../tests/_test_agentic_provider.py)（30 项）。
+- **修复 API Key「模型准入」无法勾选媒体与嵌入模型**：
+  - [`dashboard.html`](../dashboard.html) 新增 `loadKeyExtraModelCatalog()`，按绑定出口拉取 `/v1/media/models`（生图 / 生视频）并纳入嵌入模型 `bge-m3`；媒体接口不可用或纯文本入口下静默降级不阻塞对话模型加载。
+  - 模型准入选择器按「对话模型 / 媒体与嵌入模型」分组展示并区分徽章（`生图` / `生视频` / `嵌入`），新增「全选对话 / 全选媒体」快捷按钮防止限聊 Key 误放昂贵视频模型，并自动保留已保存但离线未返回的模型 ID 防编辑误删；三语词典同步并新增 [`tests/_test_key_media_models_ui.js`](../tests/_test_key_media_models_ui.js)。
+- **全量测试**：**340 个套件：256 个 Python + 84 个 JS，340 passed, 0 failed, 0 skipped**。
+
 ## v2.3.7
 
 - **实时 `/v3/config` 成为模型倍率唯一真相**：
